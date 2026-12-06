@@ -1,0 +1,10 @@
+{
+  "game_app_path": null,
+  "open_mode": "all",
+  "idle_check": "mid",
+  "friends": {
+    "whitelist": [],
+    "blacklist": []
+  },
+  "typing": { "speed": "mid" }
+}

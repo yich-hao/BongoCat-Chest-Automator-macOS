@@ -1,0 +1,9 @@
+.build/
+.ruff_cache/
+.DS_Store
+__pycache__/
+*.pyc
+/config.json
+/.state/
+/logs/
+/tests/output/
