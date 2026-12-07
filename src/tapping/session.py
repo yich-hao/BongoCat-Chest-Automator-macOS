@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from project.build import build_typing_helper
-from project.config import CHECK_INTERVALS, configured_game_app
+from project.config import CHECK_INTERVALS, DEFAULT_SPEED, configured_game_app
 from project.diagnostics import Log
 from project.storage import launch_gate, write_json
 from runtime.session import game_access_path
@@ -21,7 +21,6 @@ from tapping.steam_balance import read_steam_balance
 from watcher.control import locked, process_identity, run_directory, saved_status, start
 
 SPEEDS = {"low": 200, "mid": 400, "high": 800, "max": 1600}
-DEFAULT_SPEED = "mid"
 MAX_WPM = 1680
 STEAM_FRESH_NS = 60 * 10**9
 WATCHER_FRESH_NS = 120 * 10**9

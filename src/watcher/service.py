@@ -4,7 +4,7 @@ import signal
 import time
 from types import SimpleNamespace
 
-from chests.attempts import Attempts
+from chests.database import Players
 from chests.opening import OpeningController
 from chests.scheduler import Schedule
 from project.build import build_helpers
@@ -32,18 +32,14 @@ def run(root, args, instance=None, *, cancel=None):
     )
     if instance and log.directory:
         instance.update(debugDirectory=str(log.directory))
-    store = Attempts(root if instance else None) if args.watch or args.open_once else None
-    if args.watch and (
-        not getattr(instance, "commands", None) or instance.data["watchMode"] == "active"
-    ):
-        count = store.recover_all()
-        log("opening-result", status="RECOVERED", lockedAccounts=count, reason="watcher-start")
-    schedule = Schedule(store, policy=target_policy(load_config(root)))
-    opening = OpeningController(store)
+    database = Players(root) if instance and (args.watch or args.open_once) else None
+    schedule = Schedule(database, policy=target_policy(load_config(root)))
+    opening = OpeningController()
     power = PowerMonitor(log)
     session = None
     manual_recovery = False
     ready_pid = None
+    previous_game_pid = None
 
     def check_interruption():
         if cancel:
@@ -102,6 +98,15 @@ def run(root, args, instance=None, *, cancel=None):
                             debuggerCleanup="confirmed", debuggerGamePid=None, cleanupStage=None
                         )
                     raise
+                if previous_game_pid is not None and pid != previous_game_pid:
+                    log(
+                        "game-process-changed",
+                        previousPid=previous_game_pid,
+                        pid=pid,
+                        discardedPending=len(opening.pending),
+                    )
+                    opening.clear_pending(schedule)
+                previous_game_pid = pid
                 if instance:
                     instance.update(
                         debuggerCleanup="confirmed",
@@ -129,6 +134,8 @@ def run(root, args, instance=None, *, cancel=None):
                     instance.update(error=str(error))
             finally:
                 release()
+            if fast_recovery:
+                opening.clear_pending(schedule)
             schedule.reset_users(list(schedule.users), time.monotonic())
             generation = power.generation
             until = time.monotonic() + 300
@@ -149,7 +156,7 @@ def run(root, args, instance=None, *, cancel=None):
                     else "waiting-game",
                     gamePid=None,
                     nextCheckAt=None,
-                    **schedule.status_snapshot(time.monotonic(), time.time()),
+                    **schedule.status_snapshot(time.monotonic(), time.time(), opening.pending),
                 )
             while fast_recovery or time.monotonic() < until or power.sleeping.is_set():
                 if cancel:
@@ -170,18 +177,6 @@ def run(root, args, instance=None, *, cancel=None):
                     else:
                         commands.reply(command, error="Game connection is waiting. See status.")
                 refresh_policy(root, schedule, log, instance)
-                if schedule.room:
-                    previous_locks = schedule.locked_accounts.copy()
-                    opening.sync(
-                        schedule,
-                        dict(
-                            localUser=schedule.room[1],
-                            lobby=schedule.room[0],
-                            users=list(schedule.users.values()),
-                        ),
-                    )
-                    if instance and previous_locks != schedule.locked_accounts:
-                        instance.update(**schedule.status_snapshot(time.monotonic(), time.time()))
                 if power.generation != generation:
                     generation = power.generation
                     fast_recovery = False
@@ -225,16 +220,20 @@ def run(root, args, instance=None, *, cancel=None):
         log("interrupted")
         raise
     finally:
-        if instance:
-            instance.update(
-                state="stopping",
-                gamePid=None,
-                **schedule.status_snapshot(time.monotonic(), time.time()),
-            )
         try:
-            release()
+            if instance:
+                instance.update(
+                    state="stopping",
+                    gamePid=None,
+                    **schedule.status_snapshot(time.monotonic(), time.time(), opening.pending),
+                )
         finally:
-            power.close()
+            try:
+                release()
+            finally:
+                power.close()
+                if database:
+                    database.close()
         log("stopped", message="Session ended; no background opener installed")
 
 
@@ -268,7 +267,6 @@ def run_worker(root, watch_mode, debug):
             openMode=policy.open_mode,
             idleCheck=policy.idle_profile,
             targetPolicyVersion=1,
-            openingStateVersion=2,
             checkCommandVersion=1,
             workerCommandsVersion=1,
             startupStage="Checking native helpers",

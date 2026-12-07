@@ -50,6 +50,7 @@ class Log:
                 "stopped",
                 "recovering",
                 "game-log",
+                "game-process-changed",
                 "membership",
                 "manual-check",
                 "sleep-detected",

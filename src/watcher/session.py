@@ -65,7 +65,7 @@ def refresh_policy(root, schedule, log, instance=None):
 def run_session(root, args, session, schedule, log, instance=None, opening=None, *, manual=False):
     game_log = GameLog()
     pending_log_events = []
-    opening = opening or OpeningController(schedule.ledger)
+    opening = opening or OpeningController()
     commands = getattr(instance, "commands", None)
     wait_for_check = getattr(instance, "wait_for_check", time.sleep)
     last_request_at = -math.inf
@@ -157,6 +157,8 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
             response["results"] = (response.get("results") or []) + withheld
         if track_membership and action in ("snapshot", "members"):
             schedule.membership(response["state"], last_request_at)
+            if action == "members":
+                opening.sync(schedule, response["state"])
         if action in ("balance", "members") and active() and schedule.room:
             current = response["state"]
             if current.get("localUser") == schedule.room[1] and type(current.get("pets")) is int:
@@ -186,9 +188,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
         if state is not None and (active() or one_shot or args.open_once or draining):
             verify_at = opening.next_wake(
                 schedule,
-                state,
                 now=now,
-                verification_only=draining and not (one_shot or args.open_once),
                 allowed=allowed,
             )
         return schedule.next_read(
@@ -228,8 +228,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
             typingCheck=typing_check["profile"] if typing_check else None,
             configError=schedule.policy_error,
             targetPolicyVersion=1,
-            openingStateVersion=2,
-            **schedule.status_snapshot(now, time.time()),
+            **schedule.status_snapshot(now, time.time(), opening.pending),
         )
 
     def snapshot(*, initialize=False, track_membership=True):
@@ -264,7 +263,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
         display(state)
         publish()
         if submit or verify_only:
-            was_verifying = opening.has_verifying(state)
+            was_verifying = opening.has_verifying()
             automatic = commands and not (priority or one_shot or args.open_once)
             now = time.monotonic()
             delay_new_openings = automatic and schedule.opening_at() <= now < schedule.opening_at(
@@ -280,11 +279,11 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                 observed_at=snapshot_at,
                 interrupted=interrupted,
                 verification_only=verify_only,
-                retry_allowed=one_shot is None,
+                retry_allowed=not (one_shot or args.open_once),
                 batch=bool(commands),
                 allow_new=not delay_new_openings,
             )
-            if was_verifying and not opening.has_verifying(state):
+            if was_verifying and not opening.has_verifying():
                 last_opening_at = time.monotonic()
             publish()
         if active() or one_shot or args.open_once:
@@ -318,7 +317,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
             if args.open_once or chest["ready"] is True
         }
         once_until = time.monotonic() + 120
-        opening.touched.clear()
+        opening.start_round()
         observe(fresh, submit=True)
 
     opening.publish = publish if instance else None
@@ -349,14 +348,14 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
         while True:
             now = time.monotonic()
             if one_shot or args.open_once:
-                if not opening.has_verifying(state, allowed) or now >= once_until:
+                if not opening.has_verifying(allowed) or now >= once_until:
                     code = 1 if now >= once_until else opening.exit_code()
                     if args.open_once:
                         return code
                     commands.reply(one_shot, code=code, summary=opening.summary())
                     one_shot, allowed, once_until = None, None, math.inf
                     publish()
-            if draining and not opening.has_verifying(state):
+            if draining and not opening.has_verifying():
                 draining = False
                 publish()
 
@@ -370,8 +369,6 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                     continue
 
             policy_changed = refresh_policy(root, schedule, log, instance)
-            if state is not None:
-                opening.sync(schedule, state)
             profile = typing_check_request(root) if commands else None
             if policy_changed or profile != typing_check:
                 typing_check = profile
@@ -391,7 +388,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                                 if not one_shot:
                                     observe(snapshot(initialize=True), submit=True)
                             else:
-                                draining = state is not None and opening.has_verifying(state)
+                                draining = state is not None and opening.has_verifying()
                             publish()
                         commands.reply(command, mode=instance.data["watchMode"])
                     elif action == "scan":

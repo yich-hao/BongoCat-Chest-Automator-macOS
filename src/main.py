@@ -4,14 +4,16 @@ import os
 import sys
 from pathlib import Path
 
-from chests.attempts import Attempts
+from chests.database import Players
 from cli.arguments import cli_parser
+from cli.statistics import show_statistics
 from cli.status import logs, status
 from project.config import (
     FRIEND_LISTS,
     configured_game_app,
     edit_friend_list,
     load_config,
+    reset_config,
     set_game_app,
     set_idle_check,
     set_open_mode,
@@ -58,7 +60,7 @@ def main():
             parser.error("--passive requires start")
         if args.debug and command not in ("start", "restart", "type"):
             parser.error("--debug requires start, restart or type")
-        if command not in ("stop", "status", "logs") and locked(ROOT):
+        if command not in ("stop", "status", "stats", "logs") and locked(ROOT):
             reject_starting(saved_status(ROOT))
         if args.set_game_path is not None:
             with launch_gate(ROOT):
@@ -66,6 +68,18 @@ def main():
             print(f"Saved game path: {app}\nSettings: {ROOT / 'config.json'}")
         elif command == "status":
             status(ROOT, args.all_users, args.verbose)
+        elif command == "stats":
+            show_statistics(ROOT, args.all_users)
+        elif command == "reset":
+            with launch_gate(ROOT):
+                if locked(ROOT):
+                    raise RuntimeError("Stop the watcher before resetting. Use ./scripts/run.sh stop.")
+                if args.value == "config":
+                    reset_config(ROOT)
+                    print("Settings restored to defaults.")
+                else:
+                    Players(ROOT, reset=True).close()
+                    print("Player database cleared and initialized.")
         elif command == "type":
             if args.keys is not None and not 1 <= args.keys <= (2**63 - 1) // 1000:
                 parser.error("--keys must be a positive number of thousands")
@@ -91,25 +105,6 @@ def main():
             result = request_command(ROOT, command)
             print(result["summary"])
             return result["code"]
-        elif command == "unlock":
-            if args.value != "all":
-                target_policy({"friends": {"whitelist": [args.value]}})
-            current = saved_status(ROOT)
-            if locked(ROOT) and current.get("openingStateVersion") != 2:
-                raise RuntimeError("The running version requires restart before account recovery")
-            if args.value == "all":
-                count = Attempts(ROOT).recover_all()
-                print(
-                    f"Restored all accounts ({count} locked); legacy locks and anomalies cleared."
-                )
-            else:
-                local = current.get("localUser") or next(
-                    (a.get("steamId") for a in current.get("accounts", []) if a.get("local")), None
-                )
-                if not local:
-                    raise RuntimeError("Local identity unavailable; run a scan first")
-                Attempts(ROOT).unlock(local, args.value)
-                print(f"Unlocked account {args.value}; anomaly count cleared.")
         elif command == "idle-check":
             with launch_gate(ROOT):
                 if args.value:

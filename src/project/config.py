@@ -15,6 +15,7 @@ FRIEND_LISTS = ("whitelist", "blacklist")
 CHECK_INTERVALS = {"low": 300, "mid": 60, "high": 30}
 CHECK_PROFILES = ("off", *CHECK_INTERVALS)
 DEFAULT_IDLE_PROFILE = "mid"
+DEFAULT_SPEED = "mid"
 
 
 @dataclass(frozen=True)
@@ -73,14 +74,7 @@ def target_policy(settings):
 def load_config(root, *, create=True, validate_targets=True):
     path = Path(root) / "config.json"
     if create and not path.exists():
-        settings = {
-            "game_app_path": None,
-            "open_mode": "all",
-            "idle_check": DEFAULT_IDLE_PROFILE,
-            "friends": {"whitelist": [], "blacklist": []},
-        }
-        save_config(root, settings)
-        return settings
+        return reset_config(root)
     try:
         settings = json.loads(path.read_text(encoding="utf-8"))
     except (ValueError, OSError) as error:
@@ -100,6 +94,18 @@ def load_config(root, *, create=True, validate_targets=True):
 
 def save_config(root, settings):
     write_json(Path(root) / "config.json", settings)
+
+
+def reset_config(root):
+    settings = {
+        "game_app_path": None,
+        "open_mode": "all",
+        "idle_check": DEFAULT_IDLE_PROFILE,
+        "friends": {"whitelist": [], "blacklist": []},
+        "typing": {"speed": DEFAULT_SPEED},
+    }
+    save_config(root, settings)
+    return settings
 
 
 def set_open_mode(root, mode):

@@ -6,10 +6,11 @@ from project.config import (
     CHECK_INTERVALS,
     CHECK_PROFILES,
     DEFAULT_IDLE_PROFILE,
+    DEFAULT_SPEED,
     FRIEND_LISTS,
     OPEN_MODES,
 )
-from tapping.session import DEFAULT_SPEED, MAX_WPM, SPEEDS
+from tapping.session import MAX_WPM, SPEEDS
 
 
 CHECK_LABELS = {
@@ -20,7 +21,6 @@ SPEED_ARGUMENT = "{" + "|".join(SPEEDS) + "}"
 CHECK_ARGUMENT = "{" + "|".join(CHECK_INTERVALS) + "}"
 WATCH_MODES = ("active", "passive")
 WPM_RANGE = f"1–{MAX_WPM}"
-UNLOCK_ARGUMENT = "{all|STEAM_ID}"
 FRIEND_ACTIONS = ("add", "remove")
 FRIEND_ACTION_ARGUMENT = "{" + "|".join(FRIEND_ACTIONS) + "}"
 FRIEND_LIST_HELP = "Edit friend filters by Steam ID. Find IDs with status --all --verbose."
@@ -44,7 +44,6 @@ IDLE_VALUES = (
     )
     + "."
 )
-UNLOCK_VALUES = "all clears locks and anomalies. A Steam ID unlocks one account."
 WPM_HELP = "Custom WPM, in place of --speed."
 KEYS_HELP = "Stop after K thousand characters (default: unlimited)."
 PASSIVE_HELP = "Connect and wait with auto-opening paused."
@@ -71,6 +70,8 @@ HELP = f"""Run directly
   status                                Show live status. q or Esc exits.
     --all                                 {STATUS_ALL_HELP}
     --verbose                             {STATUS_VERBOSE_HELP}
+  stats                                 Show saved friend visits, openings and estimated timers.
+    --all                                 Show all saved friends (default: 10).
   logs                                  Show the latest run log, newest first.
 
 Requires a running watcher
@@ -80,12 +81,13 @@ Requires a running watcher
   check                                 Check and open now. Requires active mode.
 
 Settings
+  reset config                          Restore default settings. Stop the watcher first.
+  reset database                        Clear saved player statistics. Stop the watcher first.
 {"  targets [" + "|".join(OPEN_MODES) + "]":<40}Show or save targets: {TARGET_VALUES}
 {"  whitelist " + FRIEND_ACTION_ARGUMENT + " STEAM_ID":<40}Add or remove a Steam ID from the friend whitelist.
 {"  blacklist " + FRIEND_ACTION_ARGUMENT + " STEAM_ID":<40}Add or remove a Steam ID from the friend blacklist.
                                         Find IDs with status --all --verbose.
 {"  idle-check [" + "|".join(CHECK_PROFILES) + "]":<40}Show/set active idle: {IDLE_VALUES}
-{"  unlock " + UNLOCK_ARGUMENT:<40}{UNLOCK_VALUES}
   --set-game-path PATH                  Save the path to BongoCat.app or its folder.
   -h, --help                            Show this help."""
 
@@ -105,6 +107,13 @@ def cli_parser():
     commands = parser.add_subparsers(dest="command", help=argparse.SUPPRESS)
     for name in ("stop", "restart-game", "scan", "check", "logs", "open-once"):
         commands.add_parser(name)
+    reset = commands.add_parser("reset", description="Stop the watcher before resetting data.")
+    reset.add_argument(
+        "value",
+        metavar="{config|database}",
+        choices=("config", "database"),
+        help="config restores defaults. database clears saved player statistics and timers.",
+    )
     for name, choices, details in (
         ("targets", OPEN_MODES, TARGET_VALUES),
         ("watch", WATCH_MODES, WATCH_VALUES),
@@ -117,11 +126,6 @@ def cli_parser():
             choices=choices,
             help=f"{details} Omit to show.",
         )
-    commands.add_parser("unlock").add_argument(
-        "value",
-        metavar=UNLOCK_ARGUMENT,
-        help=f"{UNLOCK_VALUES} Find IDs with status --verbose.",
-    )
     for name in FRIEND_LISTS:
         list_parser = commands.add_parser(name, description=FRIEND_LIST_HELP)
         list_parser.add_argument("action", metavar=FRIEND_ACTION_ARGUMENT, choices=FRIEND_ACTIONS)
@@ -139,6 +143,9 @@ def cli_parser():
     status_parser = commands.add_parser("status")
     status_parser.add_argument("--all", dest="all_users", action="store_true", help=STATUS_ALL_HELP)
     status_parser.add_argument("--verbose", action="store_true", help=STATUS_VERBOSE_HELP)
+    commands.add_parser("stats").add_argument(
+        "--all", dest="all_users", action="store_true", help="Show all saved friends (default: 10)."
+    )
     typing_parser = commands.add_parser("type")
     rate = typing_parser.add_mutually_exclusive_group()
     rate.add_argument("--speed", metavar=SPEED_ARGUMENT, choices=SPEEDS, help=TYPE_RATES)

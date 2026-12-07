@@ -432,32 +432,9 @@ def start(root, debug=False, watch_mode="active", *, cancel=None):
 
 
 def status_data(root):
-    from chests.attempts import Attempts
     from project.config import DEFAULT_IDLE_PROFILE, load_config, target_policy
 
     data = saved_status(root)
-    local = data.get("localUser") or next(
-        (a.get("steamId") for a in data.get("accounts", []) if a.get("local")), None
-    )
-    if local and data.get("openingStateVersion") == 2:
-        try:
-            store = Attempts(root, read_only=True)
-            for account in data.get("accounts", []):
-                owner = account.get("steamId")
-                if not owner:
-                    continue
-                locked_account = store.account(local, owner)["locked"]
-                for chest in account.get("chests", []):
-                    record = store.target(local, (owner, chest["type"]))
-                    chest["phase"] = (
-                        "LOCKED" if locked_account else record["phase"] if record else None
-                    )
-                    chest["checks"] = record.get("checks", 0) if record else 0
-                    chest["stateDueAt"] = record["due_at"] if record else None
-                    if not record and not locked_account:
-                        chest["blocked"] = False
-        except RuntimeError as error:
-            data["openingStateError"] = str(error)
     data["running"] = locked(root) and data.get("mode") != "type"
     data["typingRunning"] = typing_locked(root)
     if not data["running"]:

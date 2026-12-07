@@ -45,14 +45,12 @@ def insufficient(chest):
 
 
 def chest_time(chest, active, now):
-    if chest.get("phase") == "LOCKED":
-        return "LOCKED"
     if not active:
         return "PAUSED"
     if chest.get("enabled") is False:
         return "OFF"
     phase = chest.get("phase")
-    if phase in ("SUBMITTING", "VERIFY", "BACKOFF"):
+    if phase in ("SUBMITTING", "VERIFY"):
         remaining = (
             duration(chest["stateDueAt"] - now) if chest.get("stateDueAt") is not None else "--"
         )
@@ -147,8 +145,6 @@ def render_status(data, all_users=False, verbose=False, now=None):
         lines[-1] += f" | Typing check: {clean(data['typingCheck']).title()}"
     if data.get("configError"):
         lines.append("Opening paused: " + clean(data["configError"]))
-    if data.get("openingStateError"):
-        lines.append("Opening state error: " + clean(data["openingStateError"]))
     if state in ("starting", "attaching") and data.get("startupStage"):
         lines.append(f"Startup: {clean(data['startupStage'])}")
     if state == "stopping" and data.get("cleanupStage"):

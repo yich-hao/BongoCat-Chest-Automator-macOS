@@ -1,6 +1,7 @@
 """In-memory account learning, independent cooldowns and membership checks."""
 
 import math
+import time
 from dataclasses import dataclass
 
 from chests.local_chests import cooldown_seconds
@@ -11,7 +12,7 @@ COOLDOWN = 1800.0
 MEMBERSHIP = 60.0
 OPENING_WINDOW = 10.0
 CHEST_DEADLINES = ("game-countdown", "observed-clear-estimate", "ready", "balance-restored")
-VERIFICATION_DEADLINES = ("verify", "submitting", "backoff")
+VERIFICATION_DEADLINES = ("verify", "submitting")
 
 
 @dataclass
@@ -29,11 +30,10 @@ class Track:
 
 
 class Schedule:
-    def __init__(self, ledger=None, policy=None):
-        self.ledger = ledger
+    def __init__(self, database=None, policy=None):
+        self.database = database
         self.policy = policy or TargetPolicy()
         self.policy_error = None
-        self.locked_accounts = set()
         self.counts = {}
         self.room = None
         self.users = {}
@@ -67,7 +67,7 @@ class Schedule:
     def reset_users(self, ids, now):
         for key, track in self.tracks.items():
             if key[0] in ids:
-                # Membership changes invalidate timing, never a submitted-call guard.
+                # Preserve the guard for any submitted call.
                 track.deadline, track.source = None, "unknown"
                 track.ready = None
                 track.affordable = None
@@ -87,25 +87,31 @@ class Schedule:
                 if user["name"] == event.get("name")
             ]
             if kind in ("member-left", "member-entered"):
-                # Persona names are not unique; ambiguity resets learning, not identity.
-                self.reset_users(ids, now)
+                self.discovery_at = now
             local_left = kind == "member-left" and self.room and ids == [self.room[1]]
             if kind in ("room-left", "room-entering", "connection-lost") or local_left:
                 self.offline_room = self.room
                 self.mode = "offline"
-                self.reset_users(
-                    [identity for identity, user in self.users.items() if not user["local"]], now
-                )
+                self.discovery_at = now
             elif kind == "room-joined":
                 self.offline_room = None
                 self.mode = "checking"
-                self.reset_users(list(self.users), now)
+                self.discovery_at = now
 
     def membership(self, state, now):
         room = (state["lobby"], state["localUser"])
+        previous_room = self.room
         changed_room = room != self.room
         if changed_room:
-            self.reset_users(list(self.users), now)
+            if self.room is not None and room[1] != self.room[1]:
+                self.reset_users(self.users, now)
+            else:
+                # Preserve personal cooldowns without inferring readiness changes across rooms.
+                for (identity, _), track in self.tracks.items():
+                    if not self.users[identity]["local"]:
+                        track.ready = track.affordable = None
+                        if track.source != "observed-clear-estimate":
+                            track.deadline, track.source = None, "unknown"
             self.offline_room = None
             self.room = room
         joined = state["localInLobby"]
@@ -115,6 +121,22 @@ class Schedule:
         self.mode = "in-lobby" if joined and self.offline_room is None else "offline"
         users = {u["id"]: u for u in state["users"] if u["local"] or self.mode == "in-lobby"}
         changed_users = users.keys() != self.users.keys()
+        if self.database and (self.mode == "in-lobby" or not joined):
+            arrivals = {
+                identity for identity, user in users.items()
+                if previous_room is not None and not user["local"]
+                and (changed_room or identity not in self.users)
+            }
+            self.database.observe_members(
+                [
+                    user for identity, user in users.items()
+                    if identity in arrivals or identity not in self.users
+                    or (user["name"], user["local"]) != (
+                        self.users[identity]["name"], self.users[identity]["local"]
+                    )
+                ],
+                arrivals,
+            )
         self.users = users
         self.tracking_states = {
             identity: self.tracking_states.get(identity, "unobserved") for identity in users
@@ -131,6 +153,11 @@ class Schedule:
         self.last_snapshot_at = now
         self.membership(state, now)
         targets = []
+        saved = self.database.timers([
+            identity for identity, user in self.users.items() if not user["local"]
+        ]) if self.database else {}
+        timer_updates = {}
+        wall = time.time()
         for user in state["users"]:
             if user["id"] not in self.users:
                 continue
@@ -152,12 +179,13 @@ class Schedule:
                 if ready is True:
                     track.seen = True
                 if ready is None:
-                    track.deadline = None
-                    track.source = (
-                        "missed-cooldown"
-                        if expired or track.source == "missed-cooldown"
-                        else "unknown"
-                    )
+                    if user["local"] or expired or track.source != "observed-clear-estimate":
+                        track.deadline = None
+                        track.source = (
+                            "missed-cooldown"
+                            if expired or track.source == "missed-cooldown"
+                            else "unknown"
+                        )
                 elif ready is False:
                     if remaining is not None:
                         track.seen = True
@@ -166,6 +194,8 @@ class Schedule:
                         track.deadline, track.source = None, "missed-cooldown"
                     elif track.ready is True:
                         track.deadline, track.source = now + COOLDOWN, "observed-clear-estimate"
+                        if not user["local"] and not track.blocked:
+                            timer_updates[key] = int(wall + COOLDOWN)
                     elif track.deadline is not None and track.deadline > now:
                         pass
                     else:
@@ -186,7 +216,16 @@ class Schedule:
                 track.ready = ready
                 track.affordable = chest.get("affordable")
                 track.pending = bool(user["local"] and chest.get("pending"))
+                due = saved.get(key)
+                if due is not None and key not in timer_updates:
+                    if ready is True or due <= wall:
+                        timer_updates[key] = None
+                    elif track.deadline is None and not track.blocked:
+                        track.deadline, track.source = now + due - wall, "observed-clear-estimate"
+                        track.seen = True
             self.classify(user)
+        if self.database and timer_updates:
+            self.database.save_timers(timer_updates)
         self.discovery_at = now + DISCOVERY if not self.all_tracked else math.inf
         return targets
 
@@ -196,7 +235,7 @@ class Schedule:
             t.deadline is not None and t.source in ("game-countdown", "observed-clear-estimate")
             for t in tracks
         ]
-        covered = all(timed) and (user["local"] or all(t.cycles for t in tracks))
+        covered = all(timed)
         # Two observed cycles support only a provisional single-category inference.
         single = not user["local"] and any(
             t.cycles >= 2 and timed[k] and tracks[1 - k].ready is False and not tracks[1 - k].seen
@@ -229,13 +268,12 @@ class Schedule:
         return all(
             self.tracking_states[identity] == "tracked"
             for identity, user in self.users.items()
-            if self.enabled(user) and identity not in self.locked_accounts
+            if self.enabled(user)
         )
 
     def can_open(self, key):
         return (
             key in self.tracks
-            and key[0] not in self.locked_accounts
             and self.enabled(self.users[key[0]])
             and (self.users[key[0]]["local"] or self.mode == "in-lobby")
         )
@@ -269,16 +307,14 @@ class Schedule:
         return now >= self.discovery_at or any(
             t.deadline is not None and t.deadline <= now
             for key, t in self.tracks.items()
-            if self.enabled(self.users[key[0]]) and key[0] not in self.locked_accounts
+            if self.enabled(self.users[key[0]])
         )
 
     def next_wake(self):
         deadlines = [
             t.deadline
             for key, t in self.tracks.items()
-            if t.deadline is not None
-            and self.enabled(self.users[key[0]])
-            and key[0] not in self.locked_accounts
+            if t.deadline is not None and self.enabled(self.users[key[0]])
         ]
         return min([self.members_at, self.discovery_at] + deadlines)
 
@@ -342,17 +378,14 @@ class Schedule:
             return ordinary, "balance"
         return ordinary, "snapshot" if full <= ordinary or missed_friend else "members"
 
-    def status_snapshot(self, now, wall_time):
+    def status_snapshot(self, now, wall_time, pending=None):
+        pending = pending or {}
         accounts = []
         for identity, user in self.users.items():
             chests = []
             for kind in (0, 1):
                 track = self.tracks[(identity, kind)]
-                record = (
-                    self.ledger.target(self.room[1], (identity, kind))
-                    if self.ledger and self.room
-                    else None
-                )
+                record = pending.get((identity, kind), {})
                 timed = track.deadline is not None and track.source in (
                     "game-countdown",
                     "observed-clear-estimate",
@@ -368,13 +401,9 @@ class Schedule:
                         dueAt=wall_time + track.deadline - now if timed else None,
                         count=self.counts.get((identity, kind), 0),
                         enabled=self.enabled(user),
-                        phase="LOCKED"
-                        if identity in self.locked_accounts
-                        else record["phase"]
-                        if record
-                        else None,
-                        checks=record.get("checks", 0) if record else 0,
-                        stateDueAt=record["due_at"] if record else None,
+                        phase=record.get("phase"),
+                        checks=record.get("checks", 0),
+                        stateDueAt=record.get("due_at"),
                     )
                 )
             accounts.append(
