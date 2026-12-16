@@ -3,7 +3,7 @@
 import ctypes
 import threading
 
-from runtime.session import RuntimePausedError
+from runtime.session import SystemSleepError
 
 CAN_SLEEP = 0xE0000270
 WILL_SLEEP = 0xE0000280
@@ -36,7 +36,7 @@ class PowerMonitor:
         if self.error:
             raise RuntimeError(self.error)
         if self.sleeping.is_set():
-            raise RuntimePausedError("System is preparing to sleep; detach before acknowledgement")
+            raise SystemSleepError("System is preparing to sleep; detach before acknowledgement")
 
     def acknowledge(self, success=True):
         if not success:
@@ -76,8 +76,8 @@ class PowerMonitor:
             )
             self.io.IOAllowPowerChange(self.connection, argument or 0)
         elif kind == HAS_POWERED_ON:
-            self.generation += 1
             self.sleeping.clear()
+            self.generation += 1
             self.log("power", event="wake")
 
     def _listen(self):

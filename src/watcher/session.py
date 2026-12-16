@@ -15,6 +15,7 @@ from runtime.session import (
     RuntimeUnavailableError,
 )
 from tapping.session import typing_check_request
+from watcher.control import status_data
 
 
 def display(state):
@@ -47,6 +48,7 @@ def refresh_policy(root, schedule, log, instance=None):
         log(
             "target-policy",
             openMode=schedule.policy.open_mode,
+            friendFilter=schedule.policy.friend_filter,
             idleCheck=schedule.policy.idle_profile,
             whitelistCount=len(schedule.policy.whitelist),
             blacklistCount=len(schedule.policy.blacklist),
@@ -55,6 +57,7 @@ def refresh_policy(root, schedule, log, instance=None):
     if instance and changed:
         instance.update(
             openMode=schedule.policy.open_mode,
+            friendFilter=schedule.policy.friend_filter,
             idleCheck=schedule.policy.idle_profile,
             configError=schedule.policy_error,
             targetPolicyVersion=1,
@@ -62,7 +65,7 @@ def refresh_policy(root, schedule, log, instance=None):
     return changed
 
 
-def run_session(root, args, session, schedule, log, instance=None, opening=None, *, manual=False):
+def run_session(root, args, session, schedule, log, instance=None, opening=None):
     game_log = GameLog()
     pending_log_events = []
     opening = opening or OpeningController()
@@ -82,8 +85,9 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
     def active():
         return instance.data["watchMode"] == "active" if commands else args.watch
 
-    def check_pending():
-        return instance is not None and getattr(instance, "check_pending", False)
+    def open_now_pending():
+        command = commands.peek() if commands else None
+        return isinstance(command, dict) and command["action"] == "open-now"
 
     def manual_status(status, label):
         log("manual-check", status=status)
@@ -91,7 +95,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
             instance.update(manualCheck=label)
 
     def interrupted():
-        if check_pending():
+        if not one_shot and open_now_pending():
             return True
         pending = commands.peek() if commands else None
         return bool(
@@ -206,7 +210,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
         if not instance:
             return
         now = time.monotonic()
-        deadline = now if check_pending() and active() else next_read(now)[0]
+        deadline = now if not one_shot and open_now_pending() else next_read(now)[0]
         instance.update(
             state="running",
             gamePid=getattr(session, "pid", None),
@@ -224,6 +228,7 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                 else None
             ),
             openMode=schedule.policy.open_mode,
+            friendFilter=schedule.policy.friend_filter,
             idleCheck=schedule.policy.idle_profile,
             typingCheck=typing_check["profile"] if typing_check else None,
             configError=schedule.policy_error,
@@ -310,35 +315,70 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
 
     def start_round(fresh):
         nonlocal allowed, once_until
+        in_flight = {
+            key for key, record in opening.pending.items()
+            if record["phase"] in ("SUBMITTING", "VERIFY")
+        }
         allowed = {
             (user["id"], chest["type"])
             for user in fresh["users"]
             for chest in user["chests"]
-            if args.open_once or chest["ready"] is True
+            if args.open_once or (
+                chest["ready"] is True and (user["id"], chest["type"]) not in in_flight
+            )
         }
         once_until = time.monotonic() + 120
         opening.start_round()
-        observe(fresh, submit=True)
+        observe(fresh, submit=True, priority=bool(one_shot))
+
+    def start_open_now(command, *, initialize=False):
+        nonlocal one_shot
+        manual_status("started", "Reading game data")
+        try:
+            fresh = snapshot(initialize=initialize)
+            one_shot = command
+            start_round(fresh)
+        except Exception as error:
+            one_shot = None
+            commands.reply(command, error=str(error))
+            raise
+        if opening.has_verifying(allowed):
+            manual_status("verifying", "Verifying openings")
+
+    def finish_open_now():
+        nonlocal one_shot, allowed, once_until
+        command = one_shot
+        unconfirmed = opening.touched - opening.confirmed
+        manual_status(
+            "completed",
+            f"{len(opening.confirmed)} opened, {len(unconfirmed)} unconfirmed"
+            if opening.touched else "No chests submitted",
+        )
+        one_shot, allowed, once_until = None, None, math.inf
+        publish()
+        result = status_data(root)
+        for account in result.get("accounts", ()):
+            for chest in account["chests"]:
+                key = (account["steamId"], chest["type"])
+                if key in opening.confirmed:
+                    chest["openingResult"] = "OPENED"
+                elif key in unconfirmed:
+                    chest["openingResult"] = "Unconfirmed"
+        commands.reply(command, code=int(bool(unconfirmed)), status=result)
 
     opening.publish = publish if instance else None
     if commands:
         instance.update(connectionReadyAt=time.monotonic())
-    if active() or not commands:
-        if check_pending() and active():
-            instance.check_pending = False
-            manual = True
-        if manual:
-            manual_status("started", "Reading game data")
+    initial_open = commands.receive(action="open-now") if open_now_pending() else None
+    if initial_open:
+        start_open_now(initial_open, initialize=True)
+    elif active() or not commands:
         fresh = snapshot(initialize=True)
         if args.open_once:
             start_round(fresh)
         else:
-            observe(fresh, submit=active(), priority=manual)
-        if manual:
-            manual_status("completed", "Fresh game data read")
+            observe(fresh, submit=active())
     else:
-        if manual:
-            manual_status("paused", "Auto-opening paused")
         publish()
 
     if not (commands or args.watch or args.open_once):
@@ -349,23 +389,18 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
             now = time.monotonic()
             if one_shot or args.open_once:
                 if not opening.has_verifying(allowed) or now >= once_until:
-                    code = 1 if now >= once_until else opening.exit_code()
                     if args.open_once:
-                        return code
-                    commands.reply(one_shot, code=code, summary=opening.summary())
-                    one_shot, allowed, once_until = None, None, math.inf
-                    publish()
+                        return 1 if now >= once_until else opening.exit_code()
+                    finish_open_now()
             if draining and not opening.has_verifying():
                 draining = False
                 publish()
 
             session.check_awake()
-            if check_pending():
-                instance.check_pending = False
-                if active():
-                    manual_status("started", "Reading game data")
-                    observe(snapshot(), submit=True, priority=True)
-                    manual_status("completed", "Fresh game data read")
+            if not one_shot and open_now_pending():
+                command = commands.receive(action="open-now")
+                if command:
+                    start_open_now(command)
                     continue
 
             policy_changed = refresh_policy(root, schedule, log, instance)
@@ -374,10 +409,15 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                 typing_check = profile
                 publish()
 
-            command = commands.receive() if commands else None
+            command = None
+            if commands:
+                command = commands.receive(exclude="open-now") if one_shot else commands.receive()
             if command:
                 action, value = command["action"], command["value"]
                 log("watcher-command", action=action, value=value)
+                if action == "open-now":
+                    start_open_now(command)
+                    continue
                 try:
                     if action == "watch" and value in (None, "active", "passive"):
                         changed = value is not None and active() != (value == "active")
@@ -398,10 +438,6 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                         else:
                             observe(fresh)
                         commands.reply(command, state=fresh)
-                    elif action == "open-once" and one_shot is None:
-                        fresh = snapshot()
-                        one_shot = command
-                        start_round(fresh)
                     else:
                         commands.reply(
                             command, error="Unsupported command or an opening round is in progress."
@@ -418,8 +454,8 @@ def run_session(root, args, session, schedule, log, instance=None, opening=None,
                 if action == "snapshot":
                     observe(
                         snapshot(),
-                        submit=active() or bool(one_shot) or args.open_once,
-                        verify_only=draining and not (one_shot or args.open_once),
+                        submit=active() or args.open_once,
+                        verify_only=bool(one_shot) or (draining and not args.open_once),
                     )
                 else:
                     request(action)

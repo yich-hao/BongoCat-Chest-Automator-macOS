@@ -75,12 +75,6 @@ class OpeningController:
     def exit_code(self):
         return int(bool(self.touched - self.confirmed - self.unpaid))
 
-    def summary(self):
-        if not self.touched:
-            return "No eligible chests."
-        confirmed = len(self.confirmed)
-        return f"Opening round complete. Confirmed: {confirmed} | Unconfirmed: {len(self.touched) - confirmed}"
-
     def learn(self, key, reason, log):
         self.pending[key] = dict(phase="LEARN", due_at=time.time() + 60)
         log("opening-result", user=key[0], type=key[1], status="LEARN", reason=reason, nextIn=60)

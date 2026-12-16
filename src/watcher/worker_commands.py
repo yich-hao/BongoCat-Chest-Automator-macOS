@@ -1,4 +1,4 @@
-"""Single pending local command for the watcher, with a private reply per caller."""
+"""Local watcher commands with a priority opening slot and private replies."""
 
 import fcntl
 import json
@@ -13,22 +13,25 @@ class WorkerCommands:
     def __init__(self, root, generation):
         self.directory = Path(root) / ".state"
         self.pending = self.directory / "command.json"
+        self.priority = self.directory / "open-now.json"
         self.generation = generation
 
-    def _read(self):
+    def _read(self, path):
         try:
-            return json.loads(self.pending.read_text())
+            return json.loads(path.read_text())
         except (FileNotFoundError, ValueError):
             return None
 
     def peek(self):
-        return self._available(self._read())
+        return self._available(self._read(self.priority)) or self._available(
+            self._read(self.pending)
+        )
 
     def _available(self, command, *, report_expiry=False):
         if (
             isinstance(command, dict)
             and command.get("generation") == self.generation
-            and command.get("action") in ("scan", "open-once", "watch")
+            and command.get("action") in ("scan", "watch", "open-now")
             and "value" in command
         ):
             try:
@@ -41,14 +44,22 @@ class WorkerCommands:
                 pass
         return None
 
-    def receive(self):
-        if not self.pending.exists():
+    def receive(self, action=None, *, exclude=None):
+        paths = (self.priority, self.pending)
+        if action == "open-now":
+            paths = (self.priority,)
+        elif exclude == "open-now":
+            paths = (self.pending,)
+        if not any(path.exists() for path in paths):
             return None
         with (self.directory / "command.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            command = self._available(self._read(), report_expiry=True)
-            self.pending.unlink(missing_ok=True)
-            return command
+            for path in paths:
+                command = self._available(self._read(path), report_expiry=True)
+                path.unlink(missing_ok=True)
+                if command:
+                    return command
+        return None
 
     def reply_path(self, command):
         name = command["reply"]
@@ -62,8 +73,10 @@ class WorkerCommands:
         except FileNotFoundError:
             pass
 
-    def call(self, action, value, running):
-        deadline = time.monotonic() + 180
+    def call(self, action, value, running, *, wake=None):
+        # A late connection and its initial snapshot can precede 120s of verification.
+        deadline = time.monotonic() + (240 if action == "open-now" else 180)
+        path = self.priority if action == "open-now" else self.pending
         with tempfile.TemporaryDirectory(prefix="command-", dir=self.directory) as directory:
             command = dict(
                 action=action,
@@ -74,9 +87,11 @@ class WorkerCommands:
             )
             with (self.directory / "command.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                if self._available(self._read(), report_expiry=True):
+                if self._available(self._read(path), report_expiry=True):
                     raise RuntimeError("A watcher command is pending. Try again shortly.")
-                write_json(self.pending, command)
+                write_json(path, command)
+            if wake:
+                wake()
             reply = self.reply_path(command)
             waiting_for_acceptance = True
             while time.monotonic() < deadline:
@@ -90,8 +105,8 @@ class WorkerCommands:
                     if waiting_for_acceptance and time.monotonic() >= command["expires"]:
                         with (self.directory / "command.lock").open("a") as lock:
                             fcntl.flock(lock, fcntl.LOCK_EX)
-                            if self._read() == command:
-                                self.pending.unlink(missing_ok=True)
+                            if self._read(path) == command:
+                                path.unlink(missing_ok=True)
                                 raise RuntimeError(
                                     "The watcher did not accept the command in time."
                                 ) from None

@@ -24,6 +24,7 @@ class TargetPolicy:
     whitelist: frozenset[str] = frozenset()
     blacklist: frozenset[str] = frozenset()
     idle_profile: str = DEFAULT_IDLE_PROFILE
+    friend_filter: str = "blacklist"
 
     @property
     def idle_check(self):
@@ -32,10 +33,14 @@ class TargetPolicy:
     def allows(self, user):
         if user["local"]:
             return self.open_mode != "friends"
-        return (
-            self.open_mode != "self"
-            and user["id"] not in self.blacklist
-            and (not self.whitelist or user["id"] in self.whitelist)
+        if self.open_mode == "self":
+            return False
+        if self.friend_filter == "whitelist":
+            return user["id"] in self.whitelist
+        if self.friend_filter == "blacklist":
+            return user["id"] not in self.blacklist
+        return user["id"] not in self.blacklist and (
+            not self.whitelist or user["id"] in self.whitelist
         )
 
 
@@ -68,7 +73,10 @@ def target_policy(settings):
         if not isinstance(values, list) or not all(map(valid_steam_id, values)):
             raise RuntimeError(f"Invalid config: friends.{name} must contain Steam ID strings")
         lists.append(frozenset(values))
-    return TargetPolicy(mode, *lists, idle_profile)
+    if "friend_filter" in friends and friends["friend_filter"] not in FRIEND_LISTS:
+        raise RuntimeError("Invalid config: friends.friend_filter must be whitelist or blacklist")
+    friend_filter = friends.get("friend_filter", "legacy" if lists[0] else "blacklist")
+    return TargetPolicy(mode, *lists, idle_profile, friend_filter)
 
 
 def load_config(root, *, create=True, validate_targets=True):
@@ -101,7 +109,7 @@ def reset_config(root):
         "game_app_path": None,
         "open_mode": "all",
         "idle_check": DEFAULT_IDLE_PROFILE,
-        "friends": {"whitelist": [], "blacklist": []},
+        "friends": {"whitelist": [], "blacklist": [], "friend_filter": "blacklist"},
         "typing": {"speed": DEFAULT_SPEED},
     }
     save_config(root, settings)
@@ -125,15 +133,36 @@ def set_idle_check(root, profile):
     save_config(root, settings)
 
 
-def edit_friend_list(root, list_name, steam_id, *, add):
-    if not valid_steam_id(steam_id):
+def set_friend_filter(root, value):
+    settings = load_config(root)
+    settings.setdefault("friends", {})["friend_filter"] = value
+    target_policy(settings)
+    save_config(root, settings)
+
+
+def edit_friend_list(root, list_name, steam_ids, *, add):
+    if not all(map(valid_steam_id, steam_ids)):
         raise ValueError("Invalid Steam ID. Find IDs with status --all --verbose.")
     settings = load_config(root)
     friends = settings.setdefault("friends", {})
     ids = friends.get(list_name, [])
-    if (steam_id in ids) == add:
-        return
-    friends[list_name] = [*ids, steam_id] if add else [value for value in ids if value != steam_id]
+    updated = list(dict.fromkeys([*ids, *steam_ids])) if add else [
+        value for value in ids if value not in steam_ids
+    ]
+    if set(updated) == set(ids):
+        return False
+    # Keep an implicit blacklist active when the first whitelist entry is added.
+    if target_policy(settings).friend_filter == "blacklist":
+        friends.setdefault("friend_filter", "blacklist")
+    friends[list_name] = updated
+    save_config(root, settings)
+    return True
+
+
+def clear_friend_lists(root):
+    settings = load_config(root)
+    friends = settings.setdefault("friends", {})
+    friends.update(whitelist=[], blacklist=[])
     save_config(root, settings)
 
 
@@ -181,6 +210,10 @@ def set_game_app(root, value):
     return app
 
 
+def default_game_app():
+    return Path.home() / "Library/Application Support/Steam/steamapps/common/BongoCat/BongoCat.app"
+
+
 def configured_game_app(root, *, interactive=None):
     if (Path(root) / "config.json").exists():
         settings = load_config(root, create=False)
@@ -188,11 +221,8 @@ def configured_game_app(root, *, interactive=None):
         with launch_gate(root):
             settings = load_config(root)
     if not settings.get("game_app_path"):
-        default = (
-            Path.home() / "Library/Application Support/Steam/steamapps/common/BongoCat/BongoCat.app"
-        )
         try:
-            app = validate_game_app(default)
+            app = validate_game_app(default_game_app())
         except ValueError:
             pass
         else:

@@ -126,13 +126,20 @@ def render_status(data, all_users=False, verbose=False, now=None):
         balance += " (INSUFFICIENT)"
     lines.append(f"Clicks: {balance}")
     next_check = "--"
+    next_label = "Next check"
     if running and data.get("nextCheckAt"):
         next_check = duration(
             datetime.datetime.fromisoformat(data["nextCheckAt"]).timestamp() - now
         )
-    lines.append(f"Next check in {next_check} | CNT={data.get('totalCount', 0)}")
+        if state in ("waiting-game", "waiting-ready"):
+            next_label = "Reconnect"
+    lines.append(f"{next_label} in {next_check} | CNT={data.get('totalCount', 0)}")
     if data.get("openMode"):
-        lines[-1] += f" | Targets: {clean(data['openMode'])}"
+        lines[-1] += f" | Mode: {clean(data['openMode'])}"
+    if data.get("friendFilter"):
+        friend_filter = data["friendFilter"]
+        label = "whitelist + blacklist" if friend_filter == "legacy" else clean(friend_filter)
+        lines[-1] += f" | Friend filter: {label}"
     if "idleCheck" in data:
         idle_check = data["idleCheck"]
         idle_label = (
@@ -150,7 +157,7 @@ def render_status(data, all_users=False, verbose=False, now=None):
     if state == "stopping" and data.get("cleanupStage"):
         lines.append(f"Shutdown: {clean(data['cleanupStage'])}")
     if running and data.get("manualCheck"):
-        lines.append(f"Manual check: {clean(data['manualCheck'])}")
+        lines.append(f"Open now: {clean(data['manualCheck'])}")
     selected = accounts if all_users else accounts[:10]
     if selected:
         lines.append("")
@@ -165,7 +172,13 @@ def render_status(data, all_users=False, verbose=False, now=None):
         for account in selected:
             chests = {c["type"]: c for c in account["chests"]}
             times.append([chest_time(chests.get(k, {}), state == "running", now) for k in (0, 1)])
-            counts.append([f"CNT={chests.get(k, {}).get('count', 0)}" for k in (0, 1)])
+            counted = []
+            for kind in (0, 1):
+                chest = chests.get(kind, {})
+                count = f"CNT={chest.get('count', 0)}"
+                outcome = chest.get("openingResult")
+                counted.append(f"{count} {outcome}" if outcome else count)
+            counts.append(counted)
         time_widths = [max(width(row[k]) for row in times) for k in (0, 1)]
         count_widths = [max(width(row[k]) for row in counts) for k in (0, 1)]
         for name, remaining, counted in zip(names, times, counts):

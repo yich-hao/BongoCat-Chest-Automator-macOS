@@ -19,16 +19,17 @@ Persistent settings are stored in `config.json` at the project root.
 ## Features and commands
 
 Run commands with `./scripts/run.sh`. See `./scripts/run.sh --help` for all options.
+Use a unique command prefix such as `star` for `start`. Arguments can narrow the match, as in `w a` for `whitelist add`. A prefix that still matches several commands lists them with their descriptions.
 
 | Command | Effect |
 | --- | --- |
 | `start`, `start --passive`, `watch` | Start automatic chest opening, connect with it paused, or change the mode of a running watcher. |
-| `targets self`, `targets friends`, `targets all` | Set automatic opening targets to yourself, eligible lobby friends, or both (default). |
+| `mode self`, `mode friends`, `mode all` | Set automatic openings for yourself, eligible lobby friends, or both (default). |
+| `friend-filter whitelist`, `friend-filter blacklist` | Switch the active friend filter. |
 | `idle-check` | Set the idle polling frequency. `off` keeps chest timers and a 30-minute check. |
 | `scan` | Read chest status and click balance once. |
-| `check` | Check now and try to open eligible chests. Requires active mode. |
-| `open-once` | Open eligible chests and verify the results once, including in passive mode. |
-| `whitelist`, `blacklist` | Add or remove Steam IDs from the friend whitelist and blacklist. A nonempty whitelist limits which friends are eligible. The blacklist takes precedence. |
+| `open-now` | Open eligible chests in active or passive mode, wait for verification, and print status once. |
+| `whitelist`, `blacklist` | View saved players. Use `add` or `del` to select players by number or supply Steam IDs. |
 | `type` | Start automatic tapping with speed presets, custom WPM, character limits, and optional live balance checks. |
 | `status` | View live chest timers, click balance, opening counts, and the next check. Press `q` or `Esc` to exit. |
 | `stats` | View saved friend visits, opening counts, and estimated chest timers. Use `--all` to show all recorded friends. |
@@ -36,11 +37,11 @@ Run commands with `./scripts/run.sh`. See `./scripts/run.sh --help` for all opti
 | `stop` | Stop the watcher and typing. |
 | `restart` | Restart the watcher in its previous mode. |
 | `restart-game` | Relaunch Bongo Cat through Steam and restore the watcher if it was running. |
-| `reset config`, `reset database` | Restore default settings or clear saved player statistics and timers. Stop the watcher first. |
+| `reset config`, `reset database` | Confirm a settings or database reset. Both clear the friend lists and restore a running watcher afterward. |
 
 Find Steam IDs with `./scripts/run.sh status --all --verbose`.
 
-`watch`, `scan`, `check`, and `open-once` require a running watcher.
+`watch`, `scan`, and `open-now` require a running watcher.
 
 For automatic tapping, grant your terminal macOS Accessibility permission, focus the typing window, and press `Esc` there to stop.
 

@@ -2,6 +2,7 @@
 
 import signal
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from chests.database import Players
@@ -17,12 +18,17 @@ from runtime.session import (
     RuntimeCleanupError,
     RuntimeEndedError,
     RuntimeUnavailableError,
+    SystemSleepError,
     game_pid,
 )
 from watcher.control import Instance, ensure_debugger_released
 from watcher.game_control import game_launch_ready
 from watcher.session import refresh_policy, run_session
 from watcher.worker_commands import WorkerCommands
+
+RECOVERY_DELAY = 300
+WAKE_RECONNECT_DELAY = 15
+WAKE_RETRY_DELAY = 30
 
 
 def run(root, args, instance=None, *, cancel=None):
@@ -37,9 +43,9 @@ def run(root, args, instance=None, *, cancel=None):
     opening = OpeningController()
     power = PowerMonitor(log)
     session = None
-    manual_recovery = False
     ready_pid = None
     previous_game_pid = None
+    generation = power.generation
 
     def check_interruption():
         if cancel:
@@ -66,12 +72,23 @@ def run(root, args, instance=None, *, cancel=None):
             instance.update(debuggerCleanup="confirmed", debuggerGamePid=None, cleanupStage=None)
         power.acknowledge()
 
+    def publish_waiting(state, *, reconnect_at=None, **fields):
+        if instance:
+            deadline = None
+            if reconnect_at is not None:
+                seconds = max(0, reconnect_at - time.monotonic())
+                deadline = datetime.fromtimestamp(time.time() + seconds, timezone.utc).isoformat()
+            instance.update(state=state, nextCheckAt=deadline, **fields)
+
     try:
         while True:
             pid = None
             fast_recovery = False
+            wake_recovery = False
             try:
                 check_interruption()
+                if power.generation != generation:
+                    raise SystemSleepError("Power state changed before connecting to the game")
                 pid = ready_pid if ready_pid is not None else game_pid(app)
                 ready_pid = None
                 if instance:
@@ -114,8 +131,7 @@ def run(root, args, instance=None, *, cancel=None):
                         cleanupStage=None,
                         adapter=getattr(session, "adapter", None),
                     )
-                manual, manual_recovery = manual_recovery, False
-                return run_session(root, args, session, schedule, log, instance, opening, manual=manual)
+                return run_session(root, args, session, schedule, log, instance, opening)
             except RuntimeCleanupError:
                 power.acknowledge(False)
                 raise
@@ -124,47 +140,52 @@ def run(root, args, instance=None, *, cancel=None):
                     raise
                 ready_pid = None
                 fast_recovery = isinstance(error, GameProcessUnavailableError)
+                wake_recovery = isinstance(error, SystemSleepError)
+                delay = WAKE_RECONNECT_DELAY if wake_recovery else RECOVERY_DELAY
                 log(
                     "recovering",
                     message=str(error),
-                    nextReadIn=1 if fast_recovery else 300,
+                    nextReadIn=1 if fast_recovery else delay,
                     resourceRetry=False,
                 )
                 if instance:
                     instance.update(error=str(error))
+                reconnecting = instance and instance.data.get("manualCheck") == "Reconnecting to game"
+                if reconnecting:
+                    commands = getattr(instance, "commands", None)
+                    command = commands.receive(action="open-now") if commands else None
+                    if command:
+                        commands.reply(command, error=str(error))
             finally:
                 release()
             if fast_recovery:
                 opening.clear_pending(schedule)
             schedule.reset_users(list(schedule.users), time.monotonic())
-            generation = power.generation
-            until = time.monotonic() + 300
+            retry_at = time.monotonic() + delay
+            sleeping = power.sleeping.is_set()
             if instance:
                 pending = instance.data.get("manualCheck") in (
                     "Reading game data",
                     "Reconnecting to game",
+                    "Verifying openings",
                 )
-                if manual_recovery or pending:
-                    manual_recovery = False
-                    instance.update(manualCheck="Waiting for game; use check to retry")
+                if pending:
+                    instance.update(manualCheck="Waiting for game; use open-now to retry")
                     log("manual-check", status="waiting", reason=instance.data.get("error"))
-                instance.update(
-                    state="sleeping"
-                    if power.sleeping.is_set()
-                    else "waiting-ready"
-                    if pid and not fast_recovery
-                    else "waiting-game",
+                waiting_state = "waiting-ready" if pid and not fast_recovery else "waiting-game"
+                publish_waiting(
+                    "sleeping" if sleeping else waiting_state,
+                    reconnect_at=retry_at if wake_recovery and not sleeping else None,
                     gamePid=None,
-                    nextCheckAt=None,
                     **schedule.status_snapshot(time.monotonic(), time.time(), opening.pending),
                 )
-            while fast_recovery or time.monotonic() < until or power.sleeping.is_set():
+            while True:
                 if cancel:
                     cancel()
                 if power.error:
                     raise RuntimeError(power.error)
                 commands = getattr(instance, "commands", None)
-                command = commands.receive() if commands else None
+                command = commands.receive(exclude="open-now") if commands else None
                 if command:
                     if command["action"] == "watch" and command["value"] in (
                         None,
@@ -177,40 +198,57 @@ def run(root, args, instance=None, *, cancel=None):
                     else:
                         commands.reply(command, error="Game connection is waiting. See status.")
                 refresh_policy(root, schedule, log, instance)
-                if power.generation != generation:
-                    generation = power.generation
+                current_generation = power.generation
+                sleeping = power.sleeping.is_set()
+                if current_generation != generation:
+                    generation = current_generation
                     fast_recovery = False
-                    until = time.monotonic() + 300
-                    if instance:
-                        instance.update(
-                            state="sleeping" if power.sleeping.is_set() else "waiting-game",
-                            nextCheckAt=None,
-                        )
-                if power.sleeping.is_set():
+                    wake_recovery = True
+                    retry_at = time.monotonic() + WAKE_RECONNECT_DELAY
+                    publish_waiting(
+                        "sleeping" if sleeping else "waiting-game",
+                        reconnect_at=None if sleeping else retry_at,
+                    )
+                if sleeping:
                     power.acknowledge()
-                elif instance and getattr(instance, "check_pending", False):
-                    instance.check_pending = False
-                    manual_recovery = True
+                    time.sleep(1)
+                    continue
+
+                pending = commands.peek() if commands else None
+                opening_requested = isinstance(pending, dict) and pending["action"] == "open-now"
+                if opening_requested:
                     instance.update(manualCheck="Reconnecting to game")
                     log("manual-check", status="retrying-game-detection")
-                    if not fast_recovery:
+                if fast_recovery or opening_requested or time.monotonic() >= retry_at:
+                    if not (fast_recovery or wake_recovery):
                         break
-                if fast_recovery and not power.sleeping.is_set():
                     try:
                         candidate = game_pid(app)
                     except GameProcessUnavailableError:
                         candidate = None
-                    if (
+                    launch_ready = (
                         candidate is not None
-                        and candidate != pid
+                        and (wake_recovery or candidate != pid)
                         and game_launch_ready(app, candidate)
-                    ):
+                    )
+                    if power.generation != generation or power.sleeping.is_set():
+                        continue
+                    if launch_ready:
                         ready_pid = candidate
                         break
-                if power.sleeping.is_set():
-                    time.sleep(1)
-                else:
-                    getattr(instance, "wait_for_check", time.sleep)(1)
+                    if wake_recovery:
+                        retry_at = time.monotonic() + WAKE_RETRY_DELAY
+                        publish_waiting(
+                            "waiting-game" if candidate is None else "waiting-ready",
+                            reconnect_at=retry_at,
+                        )
+                    if opening_requested:
+                        instance.update(manualCheck="Waiting for game; use open-now to retry")
+                        log("manual-check", status="waiting", reason="Game is not ready")
+                        command = commands.receive(action="open-now")
+                        if command:
+                            commands.reply(command, error="Game is not ready. See status.")
+                getattr(instance, "wait_for_check", time.sleep)(1)
     except Exception as error:
         log("error", message=str(error))
         if instance:
@@ -265,9 +303,10 @@ def run_worker(root, watch_mode, debug):
         instance.update(
             watchMode=watch_mode,
             openMode=policy.open_mode,
+            friendFilter=policy.friend_filter,
             idleCheck=policy.idle_profile,
             targetPolicyVersion=1,
-            checkCommandVersion=1,
+            checkCommandVersion=3,
             workerCommandsVersion=1,
             startupStage="Checking native helpers",
         )

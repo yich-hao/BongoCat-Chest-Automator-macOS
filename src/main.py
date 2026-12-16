@@ -4,16 +4,15 @@ import os
 import sys
 from pathlib import Path
 
-from chests.database import Players
-from cli.arguments import cli_parser
+from cli.arguments import parse_cli
+from cli.settings import friend_list, reset
 from cli.statistics import show_statistics
-from cli.status import logs, status
+from cli.status import logs, render_status, status
 from project.config import (
     FRIEND_LISTS,
     configured_game_app,
-    edit_friend_list,
     load_config,
-    reset_config,
+    set_friend_filter,
     set_game_app,
     set_idle_check,
     set_open_mode,
@@ -24,7 +23,7 @@ from tapping.session import MAX_WPM, type_log
 from watcher.control import (
     locked,
     reject_starting,
-    request_check,
+    request_open_now,
     request_command,
     saved_status,
     start,
@@ -51,8 +50,7 @@ def main():
                 raise RuntimeError("Invalid background worker invocation")
             return run_worker(ROOT, arguments[1], "--debug" in arguments)
 
-        parser = cli_parser()
-        args = parser.parse_args(arguments)
+        parser, args = parse_cli(arguments)
         command = args.command or "start"
         if args.set_game_path and (args.command or args.debug or args.passive):
             parser.error("--set-game-path runs on its own")
@@ -60,7 +58,7 @@ def main():
             parser.error("--passive requires start")
         if args.debug and command not in ("start", "restart", "type"):
             parser.error("--debug requires start, restart or type")
-        if command not in ("stop", "status", "stats", "logs") and locked(ROOT):
+        if command not in ("stop", "status", "stats", "logs", "reset") and locked(ROOT):
             reject_starting(saved_status(ROOT))
         if args.set_game_path is not None:
             with launch_gate(ROOT):
@@ -71,15 +69,7 @@ def main():
         elif command == "stats":
             show_statistics(ROOT, args.all_users)
         elif command == "reset":
-            with launch_gate(ROOT):
-                if locked(ROOT):
-                    raise RuntimeError("Stop the watcher before resetting. Use ./scripts/run.sh stop.")
-                if args.value == "config":
-                    reset_config(ROOT)
-                    print("Settings restored to defaults.")
-                else:
-                    Players(ROOT, reset=True).close()
-                    print("Player database cleared and initialized.")
+            reset(ROOT, args.value)
         elif command == "type":
             if args.keys is not None and not 1 <= args.keys <= (2**63 - 1) // 1000:
                 parser.error("--keys must be a positive number of thousands")
@@ -92,8 +82,10 @@ def main():
             logs(ROOT)
         elif command == "stop":
             stop(ROOT)
-        elif command == "check":
-            request_check(ROOT)
+        elif command == "open-now":
+            result = request_open_now(ROOT)
+            print(render_status(result["status"], all_users=True), end="")
+            return result["code"]
         elif command == "restart-game":
             restart_game(ROOT)
         elif command == "watch":
@@ -101,28 +93,26 @@ def main():
             print(f"Watch: {result['mode'].title()}")
         elif command == "scan":
             display(request_command(ROOT, command)["state"])
-        elif command == "open-once":
-            result = request_command(ROOT, command)
-            print(result["summary"])
-            return result["code"]
         elif command == "idle-check":
             with launch_gate(ROOT):
                 if args.value:
                     set_idle_check(ROOT, args.value)
                 profile = target_policy(load_config(ROOT)).idle_profile
             print(f"Idle check: {profile.title()}" + (" (saved)" if args.value else ""))
-        elif command == "targets":
+        elif command in ("mode", "targets"):
             with launch_gate(ROOT):
                 if args.value:
                     set_open_mode(ROOT, args.value)
                 targets = target_policy(load_config(ROOT)).open_mode
-            print(f"Targets: {targets}" + (" (saved)" if args.value else ""))
-        elif command in FRIEND_LISTS:
-            add = args.action == "add"
+            print(f"Mode: {targets}" + (" (saved)" if args.value else ""))
+        elif command == "friend-filter":
             with launch_gate(ROOT):
-                edit_friend_list(ROOT, command, args.steam_id, add=add)
-            state = "listed" if add else "not listed"
-            print(f"{command.title()}: {args.steam_id} is {state}.")
+                if args.value:
+                    set_friend_filter(ROOT, args.value)
+                value = target_policy(load_config(ROOT)).friend_filter
+            print(f"Friend filter: {value if value != 'legacy' else 'whitelist + blacklist'}")
+        elif command in FRIEND_LISTS:
+            friend_list(ROOT, command, args.action, args.steam_ids)
         elif command in ("start", "restart"):
             if command == "start" and locked(ROOT):
                 raise RuntimeError("Already running; use status, watch, stop or restart")

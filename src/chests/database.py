@@ -104,6 +104,15 @@ class Players:
             for kind, due in enumerate((first, second)) if due is not None
         }
 
+    def names(self, identities):
+        slots = ",".join("?" for _ in identities)
+        return dict(
+            self.db.execute(
+                f"SELECT steam_id, steam_name FROM players WHERE steam_id IN ({slots})",
+                identities,
+            )
+        )
+
     def save_timers(self, timers):
         with self.db:
             for (identity, kind), due in timers.items():

@@ -54,6 +54,10 @@ class RuntimePausedError(RuntimeEndedError):
     """Release the debugger and wait for a fresh, read-only initialization."""
 
 
+class SystemSleepError(RuntimePausedError):
+    """A power notification or the continuous clock detected system sleep."""
+
+
 class GameProcessUnavailableError(RuntimePausedError):
     """The game process has exited or is absent, so watch for a fresh PID."""
 
@@ -286,7 +290,7 @@ class NativeSession:
         )
         if slept > 1:
             self.log("sleep-detected", sleepSeconds=round(slept, 1), resourceRetry=False)
-            raise RuntimePausedError(
+            raise SystemSleepError(
                 "System sleep/resume detected; release this session before read-only recovery"
             )
         self.check_game_process()

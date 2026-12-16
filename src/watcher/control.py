@@ -107,7 +107,6 @@ class Instance:
         self.root = Path(root).resolve()
         self.directory = self.root / ".state"
         self.directory.mkdir(exist_ok=True)
-        self.check_pending = False
         self.lock = (self.directory / "worker.lock").open("a")
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -176,14 +175,11 @@ class Instance:
         write_json(self.directory / "current.json", self.data)
 
     def wake_check(self):
-        self.check_pending = True
         if self.check_write is not None:
             with contextlib.suppress(BlockingIOError):
                 os.write(self.check_write, b"c")
 
     def wait_for_check(self, seconds):
-        if self.check_pending:
-            return
         if self.check_read is None:
             time.sleep(seconds)
         elif select.select([self.check_read], [], [], seconds)[0]:
@@ -221,25 +217,26 @@ def owner_pid(root, data):
     return pid
 
 
-def request_check(root):
+def request_open_now(root):
     if not locked(root):
         raise RuntimeError("Watcher is not running; use start first")
     data = saved_status(root)
     reject_starting(data)
     if data.get("mode") != "watch" or data.get("state") in ("stopped", "stopping", "error"):
-        raise RuntimeError("No active watcher accepts checks")
-    if data.get("checkCommandVersion") != 1:
-        raise RuntimeError("The running version requires restart before check")
-    if data.get("watchMode") == "passive":
-        raise RuntimeError("Use scan or open-once while the watcher is passive")
-    try:
-        os.kill(owner_pid(root, data), signal.SIGUSR1)
-    except ProcessLookupError:
-        raise RuntimeError("Watcher exited; check was not sent") from None
-    if data.get("state") in ("waiting-game", "waiting-ready", "sleeping"):
-        print("Priority check requested. See status for reconnection and read results.")
-    else:
-        print("Priority check requested. See status for the read result.")
+        raise RuntimeError("No running watcher accepts opening requests")
+    if data.get("checkCommandVersion") != 3:
+        raise RuntimeError("The running version requires restart before open-now")
+    pid = owner_pid(root, data)
+    generation = data["startedAt"]
+
+    def running():
+        return locked(root) and saved_status(root).get("startedAt") == generation
+
+    def wake():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGUSR1)
+
+    return WorkerCommands(root, generation).call("open-now", None, running, wake=wake)
 
 
 def request_command(root, action, value=None):

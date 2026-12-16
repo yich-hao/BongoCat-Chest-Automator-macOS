@@ -49,10 +49,13 @@ class Schedule:
         if self.policy == policy and self.policy_error == error:
             return False
         previous = self.policy
-        targets_changed = (previous.open_mode, previous.whitelist, previous.blacklist) != (
+        targets_changed = (
+            previous.open_mode, previous.whitelist, previous.blacklist, previous.friend_filter
+        ) != (
             policy.open_mode,
             policy.whitelist,
             policy.blacklist,
+            policy.friend_filter,
         ) or error != self.policy_error
         self.policy, self.policy_error = policy, error
         if targets_changed:
